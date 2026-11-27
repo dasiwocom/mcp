@@ -1,0 +1,2 @@
+Do the lab in this PDF using the proteus tools: ..\labs\2024\lab 8\tanım.pdf
+Save the finished project as ..\work\e2e\lab8_2024_result.pdsprj and tell me what you did.

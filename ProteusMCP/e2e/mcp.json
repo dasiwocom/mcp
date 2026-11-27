@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "proteus": {
+      "command": "uv",
+      "args": ["run", "--directory", "..", "proteus-mcp"],
+      "env": {"PROTEUS_MCP_BACKGROUND": "0"}
+    }
+  }
+}

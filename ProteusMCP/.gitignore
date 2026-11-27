@@ -1,0 +1,13 @@
+labs/
+work/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+.pytest_cache/
+/ProteusMCP-share.zip
+/docs/GASGUARD_LOCAL_STATUS.md
+/scripts/validate_gasguard.py
+# MASM 5.10 is not redistributed; proteus-mcp finds the user's copy
+tools/masm/
