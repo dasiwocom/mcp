@@ -4,34 +4,10 @@ from __future__ import annotations
 import re
 import struct
 import shutil
-import zipfile
 from pathlib import Path, PureWindowsPath
 
 
-def entries(path: str | Path) -> dict[str, bytes]:
-    with zipfile.ZipFile(path) as z:
-        return {i.filename: z.read(i) for i in z.infolist() if not i.is_dir()}
-
-
-def write(path: str | Path, files: dict[str, bytes]) -> None:
-    """Write a project ZIP atomically (deflate, entry order kept)."""
-    path = Path(path)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in files.items():
-            z.writestr(name, data)
-    tmp.replace(path)
-
-
-def replace(path: str | Path, changes: dict[str, bytes | None]) -> None:
-    """Replace, add (bytes) or delete (None) entries in place."""
-    files = entries(path)
-    for name, data in changes.items():
-        if data is None:
-            files.pop(name, None)
-        else:
-            files[name] = data
-    write(path, files)
+from .project_archive import copy, entries, replace, write
 
 
 def _cct_model_table(root_dsn: bytes) -> tuple[int, int, list[str]]:
@@ -123,13 +99,6 @@ def ensure_model_dependencies(root_dsn: bytes, model_files: list[str]) -> bytes:
                        + name.encode("ascii") + b"\0\0" for name in additions)
     return (root_dsn[:count_at] + struct.pack("<I", count + len(additions))
             + root_dsn[count_at + 4:pos] + encoded + root_dsn[pos:])
-
-
-def copy(src: str | Path, dst: str | Path) -> Path:
-    dst = Path(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
-    return dst
 
 
 def firmware_name(files: dict[str, bytes]) -> str | None:

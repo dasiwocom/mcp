@@ -22,28 +22,26 @@ from .netlist import parse as parse_netlist
 PROJECTS = paths.WORK_DIR / "projects"
 
 INSTRUCTIONS = """\
-Tools for Proteus 8.6 (Labcenter) on this Windows machine, aimed at the YTU BLM3061 8086 labs.
+Tools for Proteus 8.6 schematic capture and simulation on Windows.
 
-Typical flow for a lab PDF: lab_list() to find the lab's template (taslak.pdsprj) -> project_open ->
-schematic_components (parts, pins, connection state) -> wire it offline with schematic_add_terminals (many
-named nets / GND / VCC per call; schematic_add_terminal for one), schematic_connect (two free pins), schematic_tap (free pin onto an existing
-net, junction), schematic_delete_wire, schematic_add_part, schematic_add_generator, schematic_rename_label,
-schematic_delete / schematic_move / schematic_move_many / schematic_arrange (new device types: schematic_import_device; GUI fallback: schematic_place_devices) -> firmware_build(source=...)
-(MASM 5.10, errors with line numbers) -> schematic_check (missing wires, lone terminals) -> proteus_launch -> net_of / netlist to check wiring -> sim_start ->
-sim_log, screenshot, screenshot_part, sheet_image, terminal_screenshot, terminal_mode, sim_click, debug_window,
-debug_memory -> sim_stop -> proteus_close -> project_export to hand the result over.
-Annotated parts (U1 ...) are edited live: proteus_launch -> proteus_edit_component(ref, {...}, save=True).
-If Proteus shows a dialog the tools do not know, dialog_answer reads or answers it.
-Schematic edits need Proteus closed on that project. Proteus runs visibly; sim_click, terminal_mode and
-schematic_place_devices move the real mouse, so the user should leave it alone while they run.
+Start from a blank or existing .pdsprj with project_open. Inspect its actual parts and pins with
+schematic_components. Use the requested circuit and layout to choose placement, library parts and
+connections. Use schematic_route_batch(apply=false) to compare lengths and crossings before applying
+a batch of free-pin connections. Use schematic_tap for branches and schematic_add_terminal for rails.
 
-MASM 5.10 is not shipped: if firmware_build says it is not found, ask the user for the folder with MASM.EXE and
-LINK.EXE and call masm_location(path=...).
-Read quirks() before writing 8086 code: the assembler is MASM 5.10 (no .IF/INVOKE/@@ labels, 128-char lines)
-and the Proteus models have quirks (8251: SHR AL,1 after IN; 8259 EOIs; ADC0804 first read; POT-HG).
-Every path argument may be absolute; projects are referred to afterwards by the name project_open returns.
-For any Proteus design, model_dependencies reports model-file paths, matching model-library clues and
-microcontroller program-file paths before attempting a simulation; its license_verdict is always "not checked".
+Run schematic_check to distinguish drawn wires from label-only connections. Launch the workspace copy
+and use verify_native_connections before the first simulation, or call verify_project to check a closed project in one step.
+Use sim_start, sim_log, terminal_read and optional screenshots as evidence. A loaded firmware file only
+confirms loading. Report which behaviors were observed. Close Proteus before file-level edits.
+
+For externally compiled firmware, set PROGRAM to a project-relative path. Use model_dependencies if
+the native linker reports missing models. For 8086 coursework, lab_list, quirks and firmware_build are
+available. The optional build tool requires the user's MASM 5.10 and DOSBox installations.
+
+Annotated properties can be changed through proteus_edit_component. If Proteus shows an unfamiliar
+dialog, inspect it before using dialog_answer. Mouse-based tools use the visible desktop. Use
+project_export to deliver the edited copy and its relative assets.
+
 """
 
 try:
@@ -1180,14 +1178,16 @@ def sim_click(ref: str, hold_seconds: float = 0.3, settle_seconds: float = 0.8, 
 
 
 @mcp.tool()
-def terminal_type(text: str) -> dict:
+def terminal_type(text: str, delay_seconds: float = 0.08) -> dict:
     """Type text into the Virtual Terminal(s) during a running simulation (works in background mode).
     The text goes to every Virtual Terminal window; only a terminal whose TXD pin is wired passes it on.
-    Read the result with terminal_screenshot."""
+    Increase delay_seconds for slow simulations. Read the result with terminal_screenshot."""
     s = _require_session()
     if s.sim_state() != "running":
         raise ValueError("the simulation must be running (sim_start)")
-    n = s.terminal_type(text)
+    if not 0.02 <= delay_seconds <= 2.0:
+        raise ValueError("delay_seconds must be between 0.02 and 2.0")
+    n = s.terminal_type(text, delay=delay_seconds)
     if not n:
         raise ValueError("no Virtual Terminal window is open")
     return {"typed": text, "terminals": n}
@@ -1303,6 +1303,106 @@ def _generators_on(s: gui.Session, members: list[str]) -> list[dict]:
         return []
     want = {_norm_pin(m) for m in members}
     return [g for g in gens if want & {_norm_pin(p) for p in g["pins"]}]
+
+
+@mcp.tool()
+def verify_native_connections(checks: list[dict[str, str]]) -> dict:
+    """Check expected connections against Proteus's native netlist.
+
+    Give each requirement as {"a":"U1.PA0-WKUP","b":"R1.1","expected":"connected"}.
+    Use expected="separate" to check for an unintended short. Missing or ambiguous pins fail.
+    Launch a project and call this tool before starting the first simulation.
+    For visible-wire requirements, also use schematic_check.
+    """
+    from .native_connectivity import verify_connections
+
+    session = _require_session()
+    netlist, _ = _session_netlist(session)
+    return verify_connections(netlist.nets, checks)
+
+
+@mcp.tool()
+def schematic_route_batch(project: str, connections: list[dict[str, str]], preference: str = "clear",
+                          placements: list[dict] | None = None, apply: bool = True) -> dict:
+    """Draw pairs of free pins on a closed workspace project.
+
+    Supply connections as {"a":"U1.PA0-WKUP","b":"RV1.3"}.
+    Optionally supply part placements as {"ref":"U1","x_grid":0,"y_grid":10}.
+    Choose clear to minimize crossings and bends, or compact to prioritize shorter wires.
+    The tool tries up to four routing orders and returns their metrics. A failed batch leaves the project intact.
+    Use apply=false to preview the metrics and route points without changing the project.
+    Use verify_native_connections after launching Proteus to independently verify electrical connectivity.
+    """
+    from .adaptive_routing import route_batch
+
+    return route_batch(_closed(project), connections, preference, placements, apply)
+
+
+@mcp.tool()
+def verify_project(project: str, checks: list[dict[str, str]], run_simulation: bool = False,
+                   wait_seconds: float = 2.0) -> dict:
+    """Check a closed workspace project end to end without screen clicks by the client.
+
+    Pass pin pairs as {"a":"U1.PA1","b":"LCD1.RS","expected":"connected"}.
+    Use expected="separate" to check for shorts. The tool gives both the drawing check
+    and Proteus's electrical result. Native checks use Proteus netlist pin names.
+    Optionally start simulation after passing the native checks, then return the log
+    and firmware-load status. Startup alone does not verify circuit behavior.
+    The tool closes only the Proteus instance it starts.
+    """
+    from .native_connectivity import verify_connections
+
+    if not checks:
+        raise ValueError("Supply at least one connection requirement.")
+    if not 0.5 <= wait_seconds <= 20:
+        raise ValueError("wait_seconds must be between 0.5 and 20.")
+    path = _closed(project)
+    drawing = schematic.check(path, checks)
+    if _session is not None and _session.alive():
+        raise ValueError("Close the active Proteus session before verifying another project.")
+    try:
+        launch = proteus_launch(project)
+        netlist, _ = _session_netlist(_require_session())
+        electrical = verify_connections(netlist.nets, checks)
+        if not run_simulation:
+            simulation = {"state": "not_requested"}
+        elif not electrical["passed"]:
+            simulation = {"state": "skipped", "reason": "native_connection_check_failed"}
+        else:
+            simulation = sim_start(wait_seconds)
+        return {"project": project, "native": electrical,
+                "drawing": drawing.get("required_connections", []),
+                "simulation": simulation, "startup_warnings": launch["startup_warnings"]}
+    finally:
+        if _session is not None and _session.alive() and _session.project.resolve() == path.resolve():
+            proteus_close(force=True)
+
+
+@mcp.tool()
+def terminal_read(terminal: int = 0, lines: int = 25, contains: str | None = None) -> dict:
+    """Read displayed serial text and optionally check a substring.
+
+    Zero-based terminal index follows the order used by terminal_screenshot.
+    Match results apply to the displayed lines returned by this call.
+    """
+    from .terminal_text import read_edit_text
+
+    if not 1 <= lines <= 200:
+        raise ValueError("lines must be between 1 and 200.")
+    session = _require_session()
+    windows = session.terminal_windows()
+    if not 0 <= terminal < len(windows):
+        raise ValueError(f"Terminal index out of range. Open virtual terminals: {len(windows)}.")
+    handle = next((child for child, kind, _ in gui._children(windows[terminal])
+                   if kind.casefold() == "edit"), None)
+    if handle is None:
+        raise ValueError("The terminal window has no text display.")
+    content = read_edit_text(handle)
+    displayed = content.splitlines()[-lines:]
+    result = {"terminal": terminal, "lines": displayed}
+    if contains is not None:
+        result["matched"] = any(contains in line for line in displayed)
+    return result
 
 
 def main() -> None:

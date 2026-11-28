@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import cdb, dsn, pdsprj, route, wiring_checks
 from .devices import GLYPH_LENGTH, find_pin, pins
+from .wire_edit import attach_branch, merge_junction
 
 GRID = dsn.GRID
 SUPPORTED_FILEVER = b"814"
@@ -535,45 +536,6 @@ def _target_wires(sheet: dsn.Sheet, target: str) -> list[dict]:
     return out
 
 
-def _split_wire(sheet: dsn.Sheet, w: dict, at: list[int]) -> tuple[int, int]:
-    """Split wire `w` at point `at` (on one of its segments) into w (first holder .. at) and a new wire
-    (at .. second holder).  Returns the two keys; the caller ties both to a junction at `at`."""
-    holders = _holders(sheet).get(w["start"], [])
-    if len(holders) != 2:
-        raise dsn.DsnError("that wire is attached at one end only; it cannot be tapped")
-    pts = w["points"]
-    for i, (a, b) in enumerate(zip(pts, pts[1:])):
-        if _on_segment(tuple(at), a, b):
-            break
-    else:
-        raise dsn.DsnError("tap point is not on the wire")
-    first = pts[:i + 1] + ([at] if at != pts[i] else [])
-    second = ([at] if at != pts[i + 1] else []) + pts[i + 1:]
-    if len(first) < 2 or len(second) < 2:
-        raise dsn.DsnError("tap point is a wire end; use the object there instead")
-    new_key = sheet.new_key()
-    w["points"] = first
-    # the junction is appended after both holders, so each half's points[0] is at its other holder
-    sheet.objects.append({"type": "wire", "start": new_key, "flags": w["flags"], "style": w["style"],
-                          "labels": [], "points": second[::-1]})
-    obj, slot = holders[1]
-    obj["pointers"][slot] = new_key
-    return w["start"], new_key
-
-
-def _segments_points(w: dict):
-    """Grid points along a wire's segments."""
-    for a, b in zip(w["points"], w["points"][1:]):
-        if a[0] == b[0]:
-            step = GRID if b[1] > a[1] else -GRID
-            for y in range(a[1], b[1] + step, step):
-                yield [a[0], y]
-        elif a[1] == b[1]:
-            step = GRID if b[0] > a[0] else -GRID
-            for x in range(a[0], b[0] + step, step):
-                yield [x, a[1]]
-
-
 def tap(project: str | Path, pin: str, target: str, at_grid: list[float] | None = None) -> dict:
     """Wire an unconnected pin onto an existing net: `target` is a wired pin ("U3.A0") or a terminal / wire
     label name.  The nearest free point on that net's wires is found (or `at_grid` [x, y] is used), the wire
@@ -611,49 +573,16 @@ def tap(project: str | Path, pin: str, target: str, at_grid: list[float] | None 
         _check_clear(sheet, pts, [p["xy"], t])
     except dsn.DsnError as e:
         raise dsn.DsnError(f"no free route from {pin} to {target} ({e}); pass at_grid or use a terminal")
-    new_key = sheet.new_key()
-    j = junctions.get(tuple(t))
-    if j is not None and 0 in j["pointers"]:
-        j["pointers"][j["pointers"].index(0)] = new_key
-        # the pin's part may come after the junction in the file: points[0] goes to the first holder
-        if sheet.objects.index(comp) > sheet.objects.index(j):
-            pts = pts[::-1]
-        sheet.objects.append({"type": "wire", "start": new_key, "flags": 0, "style": w["style"],
-                              "labels": [], "points": pts})
-    else:
-        k1, k2 = _split_wire(sheet, w, t)
-        new_key = sheet.new_key()
-        sheet.objects.append({"type": "wire", "start": new_key, "flags": 0, "style": w["style"],
-                              "labels": [], "points": pts})
-        sheet.objects.append({"type": "junction", "origin": t, "pointers": [k1, k2, new_key, 0]})
-    comp["pointers"][p["slot"]] = new_key
+    junction = junctions.get(tuple(t)) if tuple(t) in open_j else None
+    pts = attach_branch(sheet, w, t, comp, p["slot"], pts, junction)
     sheet.reschedule()
     save(project, sheet)
     return {"pin": pin, "resolved": f"{p['name']} (pin {p['number'] or '?'})", "joined": target,
             "junction_grid": [t[0] / GRID, t[1] / GRID], "points_grid": [[q[0] / GRID, q[1] / GRID] for q in pts]}
 
 
-def _merge_at(sheet: dsn.Sheet, j: dict) -> None:
-    """A junction left with exactly two wires: join them into one wire and drop the junction."""
-    keys = [k for k in j["pointers"] if k]
-    wires = {w["start"]: w for w in sheet.wires()}
-    a, b = wires[keys[0]], wires[keys[1]]
-    holders = _holders(sheet)
-    ha = next(h for h in holders[a["start"]] if h[0] is not j)
-    hb = next(h for h in holders[b["start"]] if h[0] is not j)
-    pa = a["points"] if a["points"][-1] == j["origin"] else a["points"][::-1]   # holder a .. junction
-    pb = b["points"] if b["points"][0] == j["origin"] else b["points"][::-1]    # junction .. holder b
-    pts = pa + pb[1:]
-    order = {id(o): i for i, o in enumerate(sheet.objects)}
-    if (order[id(ha[0])], ha[1]) > (order[id(hb[0])], hb[1]):
-        pts = pts[::-1]
-    try:
-        pts = _simplify(pts)
-    except dsn.DsnError:
-        pass
-    a["points"], a["labels"] = pts, a["labels"] + b["labels"]
-    hb[0]["pointers"][hb[1]] = a["start"]
-    sheet.objects = [o for o in sheet.objects if o is not b and o is not j]
+def _merge_at(sheet: dsn.Sheet, junction: dict) -> None:
+    merge_junction(sheet, junction, _simplify)
 
 
 def _tidy_junctions(sheet: dsn.Sheet, touched: list[dict]) -> int:
